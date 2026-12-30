@@ -13,12 +13,17 @@ EZJB = sys.argv[1:2] == ['--ezjb']
 if EZJB:
     DIST /= 'ezjb'
 PHONE = ROOT / 'inputs'
-RELEASE = (PHONE / "phone.txt").read_text().splitlines()[0]
-PROVIDERS = dict(row.split() for row in (PHONE / 'runtime-exports.txt').read_text().splitlines())
 
 
 def run(*args):
     return subprocess.check_output(args, text=True).strip()
+
+
+def build_id(path):
+    match = re.search(r'Build ID: ([a-f0-9]{40})\b', run('llvm-readelf', '-n', path))
+    if not match:
+        raise ValueError(f'Missing build ID for {path}')
+    return match[1]
 
 
 def symbol_table(path, flag):
@@ -134,6 +139,8 @@ def check(path, stock, source):
 
 
 if __name__ == "__main__":
+    RELEASE = (PHONE / 'phone.txt').read_text().splitlines()[0]
+    PROVIDERS = dict(row.split() for row in (PHONE / 'runtime-exports.txt').read_text().splitlines())
     stock, source = stock_versions(), source_versions()
     common = stock.keys() & source.keys()
     print(f'Provider version comparisons, by symbol: {len(common)}')

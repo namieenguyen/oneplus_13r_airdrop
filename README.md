@@ -1,5 +1,9 @@
 # OnePlus 13R KIWI_V2, Wonder and Quick Share
 
+The first release target is [v1.0.0, version code 10000](module/module.prop). GitHub Actions checks and builds the current module, and uploads the ZIP and checksum on `main`. Pushing a version tag that matches `module.prop`, such as `v1.0.0`, publishes those files to GitHub Releases after the checks pass. [Workflow](.github/workflows/module.yml)
+
+To package locally, run `bash scripts/sources.sh --release`, `bash tools/kernel.sh` and `python3 scripts/package_ksu.py --release`. The packager expects the pinned firmware archive at `inputs/archives/airdrop-S918WVLU8GZIF-2.tar.gz`. [Build inputs](docs/SOURCES.md) · [Module guide](module/README.md)
+
 **v0.3.1 installed** — The [KernelSU upgrade and reboot](logs/kiwi-install-v031-500.txt) passed on the 13R. The [installed discovery test](logs/kiwi-discovery-installed-v031-500.txt) used the WebUI commands over ADB. Wonder stayed up for 17.63 seconds, TX rose from 4 to 170 and RX stayed at zero. The OnePlus scheduler logged an RTNL warning during driver startup. Stock 92C reconnected at 5180 MHz with sharing off. The graphical WebUI, Apple peer detection and file transfers remain unverified.
 
 **v0.3.1 discovery retry** — With the [scoped Mosey policy](variants/runtime/tun.rule) and temporary approximate location, [the ADB trial](logs/kiwi-wonder-tun-500.txt) showed one 17.08-second Wonder channel session. All 15 samples reported discovery and an open TUN descriptor. Automatic cleanup restored stock Wi-Fi. The [experimental ZIP](dist/runtime/QuickShare-AirDrop-13R-CPH2645-500-v0.3.1.zip) includes the cleanup and checks for location before switching. No Apple peer or transfer was verified. See [scope and risks](variants/runtime/README.md).

@@ -3,7 +3,10 @@ const {chromium} = require('playwright-core');
 const {pathToFileURL} = require('node:url');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const pageUrl = pathToFileURL(path.resolve('variants/ksu/webroot/index.html')).href;
+const {readFileSync} = require('node:fs');
+const moduleRoot = process.argv[2] || 'variants/ksu';
+const version = readFileSync(path.join(moduleRoot, 'module.prop'), 'utf8').match(/^version=(.+)$/m)[1];
+const pageUrl = pathToFileURL(path.resolve(moduleRoot, 'webroot/index.html')).href;
 (async()=>{
  const browser=await chromium.launch({executablePath:process.env.CHROME || '/opt/helium-browser-bin/helium',headless:true});
  try {
@@ -11,7 +14,7 @@ const pageUrl = pathToFileURL(path.resolve('variants/ksu/webroot/index.html')).h
  const errors=[];
  page.on('pageerror',e=>{ console.log(String(e)); errors.push(String(e)) });
  page.on('console',msg=>{if(msg.type()==='error') {console.log(msg.text()); errors.push(msg.text())}});
- await page.addInitScript(()=>{
+ await page.addInitScript(version=>{
     window.commands=[];
     window.state='off';
     window.ksu={exec(cmd,options,callback){
@@ -20,7 +23,7 @@ const pageUrl = pathToFileURL(path.resolve('variants/ksu/webroot/index.html')).h
       commands.push(verb);
       const on=state==='on';
       const info=['state='+state,'wifi='+(state==='recovery'?'enabled':'connected'),'driver='+(on?'port':'stock'),'wonder='+Number(on),'server='+Number(on),
-        'provider='+Number(on),'sender='+(on?'idle':'unknown'),'permissions='+(state==='permissions'?10:0),'freq=5180','rssi=-26','version=0.2.4'].join('\n');
+        'provider='+Number(on),'sender='+(on?'idle':'unknown'),'permissions='+(state==='permissions'?10:0),'freq=5180','rssi=-26','version='+version].join('\n');
       const output=verb==='status'?info:verb==='logs'?'2026-12-30 03:14:18 Loading Wonder and checking platform binding\n2026-12-30 03:14:19 <script>no markup</script>':'';
       setTimeout(()=>{
         if(window.fail && verb==='enable') {window[callback](1,'Radio startup failed. Attempting rollback.','');return;}
@@ -29,7 +32,7 @@ const pageUrl = pathToFileURL(path.resolve('variants/ksu/webroot/index.html')).h
         window[callback](0,output,'');
       }, verb==='status'?10:200);
     }};
- });
+ }, version);
  await page.goto(pageUrl);
  const button=page.locator('#toggle');
  const wait=s=>page.waitForSelector('#hero[data-state="'+s+'"]',{timeout:4500});

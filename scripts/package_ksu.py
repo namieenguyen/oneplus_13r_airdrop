@@ -8,8 +8,10 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 os.chdir(Path(__file__).resolve().parents[1])
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--runtime', action='store_true', help='Build experimental on-demand EZJB package')
-runtime = parser.parse_args().runtime
+variant_option = parser.add_mutually_exclusive_group()
+variant_option.add_argument('--runtime', action='store_true', help='Build experimental on-demand EZJB package')
+variant_option.add_argument('--release', action='store_true', help='Package the current module from build/modules')
+args = parser.parse_args()
 refs = Path('source/references')
 ultra, pro = refs/'ultra', refs/'pro'
 for root, rev in [(ultra,'d38d17f8956844a07bc74c4642c6f7b2db620eca'),(pro,'ff7e1ad8fe869d7885d3e6c84afea016f2b0c383')]:
@@ -24,13 +26,13 @@ def include(name, path, digest=None):
         raise SystemExit('Duplicate '+name)
     files[name] = data
 
-variant = Path('variants/ksu')
+variant = Path('module' if args.release else 'variants/ksu')
 for path in sorted(variant.iterdir()):
     if path.is_file() and (path.suffix=='.sh' or path.name in {'module.prop','sepolicy.rule','README.md'}):
         include(path.name,path)
 for name in ('index.html','app.js','style.css'):
     include('webroot/'+name,variant/'webroot'/name)
-if not runtime:
+if not (args.runtime or args.release):
     for name, digest in [
         ('qca_cld3_kiwi_v2.ko','0c32ee37057e31cee7da7574b755da22f94f97f34ce8924eaccc1dd7ac672f01'),
         ('wonder.ko','e6e5365f12de8187395626d5f8404d7b8bd3a0547ace85131447b70abd963f06')]:
@@ -48,7 +50,10 @@ for name, digest in [
     include('sources/'+name+'.c',pro/'module/src'/(name+'.c'))
 include('sources/x300pro-LICENSE',pro/'LICENSE')
 include('sources/AirDropVivoCN-LICENSE',ultra/'LICENSE')
-if runtime:
+if args.release:
+    from package_release import add_release
+    add_release(files, include)
+elif args.runtime:
     from runtime_ksu import add_runtime
     add_runtime(files, include)
 else:
@@ -65,7 +70,8 @@ def manifest(exclude=()):
 files['runtime.sha256']=manifest({'customize.sh','README.md','module.prop'})
 files['payload.sha256']=manifest()
 version=next(line.split('=',1)[1] for line in files['module.prop'].decode().splitlines() if line.startswith('version='))
-out=Path('dist/runtime' if runtime else 'dist')/f'QuickShare-AirDrop-13R-CPH2645-500-v{version}.zip'
+out=Path('dist/runtime' if args.runtime else 'dist')/f'QuickShare-AirDrop-13R-CPH2645-500-v{version}.zip'
+out.parent.mkdir(parents=True, exist_ok=True)
 with ZipFile(out,'w') as z:
     for name,data in sorted(files.items()):
         entry=ZipInfo(name,(2026,12,29,0,0,0))

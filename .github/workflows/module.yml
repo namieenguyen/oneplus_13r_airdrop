@@ -1,0 +1,115 @@
+name: KernelSU module
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: module-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check syntax and run host fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox
+          mkdir -p out
+          ln -s "$(command -v busybox)" out/busybox
+          for script in rebuild.sh scripts/*.sh tools/*.sh; do bash -n "$script"; done
+          for script in module/*.sh; do busybox ash -n "$script"; done
+          python3 -m compileall -q scripts tests
+          python3 tests/test_cleanup.py
+          python3 tests/test_provider.py
+          python3 tests/test_mosey_startup.py
+      - name: Exercise the current module WebUI
+        run: |
+          npm ci --prefix tests
+          tests/node_modules/.bin/playwright-core install --with-deps chromium
+          export CHROME="$(node -p 'require("./tests/node_modules/playwright-core").chromium.executablePath()')"
+          node tests/test_webui.cjs module
+
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      filename: ${{ steps.version.outputs.filename }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validate the release version
+        id: version
+        run: |
+          version=$(sed -n 's/^version=//p' module/module.prop)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match module version $version" >&2
+            exit 1
+          fi
+          echo "filename=QuickShare-AirDrop-13R-CPH2645-500-v$version.zip" >> "$GITHUB_OUTPUT"
+      - name: Install kernel build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison clang-18 dwarves flex kmod libelf-dev libssl-dev lld-18 llvm-18 zlib1g-dev
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Fetch pinned build inputs
+        run: |
+          bash scripts/sources.sh --release
+          mkdir -p inputs/archives
+          curl --fail --location --retry 3 \
+            https://github.com/dtechterminal/s23-ultra-tweaks/releases/download/payloads-S918WVLU8GZIF/airdrop-S918WVLU8GZIF-2.tar.gz \
+            --output inputs/archives/airdrop-S918WVLU8GZIF-2.tar.gz
+      - name: Build and assemble the ZIP
+        env:
+          ZIP: ${{ steps.version.outputs.filename }}
+        run: |
+          JOBS="$(nproc)" bash tools/kernel.sh
+          python3 scripts/package_ksu.py --release
+          cd dist
+          python3 -m zipfile -t "$ZIP"
+          sha256sum -c "$ZIP.sha256"
+      - name: Upload the module build
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: module-zip
+          path: |
+            dist/${{ steps.version.outputs.filename }}
+            dist/${{ steps.version.outputs.filename }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [checks, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: module-zip
+      - name: Publish the tagged ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP: ${{ needs.package.outputs.filename }}
+        run: |
+          sha256sum -c "$ZIP.sha256"
+          gh release create "$GITHUB_REF_NAME" "$ZIP" "$ZIP.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "OnePlus 13R $GITHUB_REF_NAME" \
+            --notes "Experimental KernelSU module for CPH2645 on OxygenOS 16.0.10.500(EX01). See the package README for scope and recovery."

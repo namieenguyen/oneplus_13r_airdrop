@@ -1,13 +1,8 @@
 """Assemble the separate EZJB runtime variant, retaining the original boot scripts."""
 from pathlib import Path
-import re
 import subprocess
 from package_ezjb import collect, pins, fw, dist
-
-
-def build_id(path):
-    notes = subprocess.check_output(['llvm-readelf', '-n', path], text=True)
-    return re.search(r'Build ID: ([a-f0-9]{40})\b', notes)[1]
+from verify import build_id
 
 
 def add_runtime(files, include):
