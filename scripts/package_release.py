@@ -1,8 +1,10 @@
 """Assemble the current KernelSU module from checked release inputs."""
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import tarfile
+from zipfile import ZipFile
 
 from package_ezjb import pins as firmware_hashes
 from verify import build_id, cnss_callbacks, run, symbol_table
@@ -10,6 +12,48 @@ from verify import build_id, cnss_callbacks, run, symbol_table
 FIRMWARE_ARCHIVE = Path('inputs/archives/airdrop-S918WVLU8GZIF-2.tar.gz')
 FIRMWARE_ARCHIVE_HASH = 'deed1ee54334dbbf6086d2aa0d194183006826913a662900377f3760d7966e1c'
 KERNEL_RELEASE = '6.1.141-android14-11-o-g41d58e50fc53'
+RELEASES = 'https://github.com/namieenguyen/oneplus_13r_airdrop/releases'
+VERSION = r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}'
+
+
+def release_info(data):
+    props = data.decode().splitlines()
+
+    def field(key):
+        value, = (line.split('=', 1)[1] for line in props if line.startswith(key + '='))
+        return value
+
+    version, code = field('version'), field('versionCode')
+    if field('id') != 'kiwi_mosey_13r' or not re.fullmatch(VERSION, version):
+        raise ValueError('Unexpected module ID or version')
+    if not re.fullmatch(r'[1-9][0-9]*', code) or int(code) > 2147483647:
+        raise ValueError('Invalid versionCode')
+    return version, int(code)
+
+
+def upgrade_list(previous, code):
+    # Only the new ZIP supplies trusted hashes. Never use an installed allowlist.
+    hashes = set(Path('module/upgrade.txt').read_text().splitlines())
+    if previous:
+        with ZipFile(previous) as old:
+            version, old_code = release_info(old.read('module.prop'))
+            if code <= old_code:
+                raise ValueError('versionCode must exceed the latest published release')
+            if version != '1.0.0':
+                hashes.update(old.read('upgrade.txt').decode().splitlines())
+            hashes.add(sha256(old.read('runtime.sha256')).hexdigest())
+    if not hashes or any(not re.fullmatch(r'[0-9a-f]{64}', digest) for digest in hashes):
+        raise ValueError('Invalid upgrade fingerprint')
+    return ('\n'.join(sorted(hashes)) + '\n').encode()
+
+
+def write_update(archive, props):
+    version, code = release_info(props)
+    base = f'{RELEASES}/download/v{version}'
+    update = dict(version=version, versionCode=code, zipUrl=f'{base}/{archive.name}',
+                  changelog=f'{base}/CHANGELOG.md')
+    archive.with_name('update.json').write_text(json.dumps(update, indent=2) + '\n')
+    archive.with_name('CHANGELOG.md').write_bytes(Path('CHANGELOG.md').read_bytes())
 
 
 def add_firmware(files):
@@ -42,13 +86,15 @@ def check_module(path, abi):
         raise ValueError(f'Symbol versions differ from the target ABI in {path}: {", ".join(conflicts)}')
 
 
-def add_release(files, include):
-    props = files['module.prop'].decode()
-    versions = re.findall(r'^version=(.*)$', props, re.MULTILINE)
-    codes = re.findall(r'^versionCode=(.*)$', props, re.MULTILINE)
-    if (len(versions) != 1 or not re.fullmatch(r'(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}', versions[0])
-            or len(codes) != 1 or not re.fullmatch(r'[1-9][0-9]*', codes[0])):
-        raise ValueError('module.prop needs a numeric release version and positive versionCode')
+def add_release(files, include, previous=None):
+    props = files['module.prop']
+    version, code = release_info(props)
+    urls = re.findall(r'^updateJson=(.*)$', props.decode(), re.MULTILINE)
+    if urls != [f'{RELEASES}/latest/download/update.json']:
+        raise ValueError('Unexpected KernelSU update URL')
+    if not Path('CHANGELOG.md').read_text().startswith(f'# OnePlus 13R v{version}\n'):
+        raise ValueError('Update CHANGELOG.md for this release')
+    files['upgrade.txt'] = upgrade_list(previous, code)
 
     abi = {name: int(crc, 16) for crc, name, _ in
            (row.split() for row in Path('kernel/abi/symbols.tsv').read_text().splitlines())}

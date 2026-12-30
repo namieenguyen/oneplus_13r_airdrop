@@ -15,7 +15,8 @@ case "$(digest "$FILTER")" in
             [ ! -e "$f" ] || abort "Another Mosey stack exists at $f"
         done ;;
     "$EDIT")
-        case "$(digest "$M/runtime.sha256")" in
+        runtime_hash=$(digest "$M/runtime.sha256")
+        case "$runtime_hash" in
             f780b606c2bb64265b7a0d37baba25cb1b3143a63693b095bd55d4609410b8d5)
                 old_version=0.1.0
                 cmp -s "$SERVER" "$M/system$SERVER" || abort "Conflicting live overlay $SERVER" ;;
@@ -43,11 +44,14 @@ case "$(digest "$FILTER")" in
             698bc722b96fddc9c1389d7c491e73866974b4a9545aa0e637bd90913da0df71) old_version=0.2.4 ;;
             97f4b4e0c18d44f41d5cd73eeee3a8bd1de688d6113681b164ee203658ef069b) old_version=0.3.0 ;;
             aed3e87a9ec8d96852952582b7241498ec8ed0d07d532504fb473452db2732f5) old_version=0.3.1 ;;
-            *) abort "Cannot verify running module. Remove old module and reboot first." ;;
+            *)
+                grep -Fxq "$runtime_hash" "$MODPATH/upgrade.txt" ||
+                    abort "Cannot verify running module. Remove old module and reboot first."
+                old_version=release ;;
         esac
         [ "$R/app_v2.xml" -ef "$FILTER" ] &&
         (cd "$M" && sha256sum -c runtime.sha256 >/dev/null) ||
-            abort "Cannot verify running v$old_version. Remove old module and reboot first."
+            abort "Cannot verify running files. Remove old module and reboot first."
         for f in "$LIB" "$VINTF"; do
             cmp -s "$f" "$M/system$f" || abort "Conflicting live overlay $f"
         done
@@ -57,7 +61,7 @@ case "$(digest "$FILTER")" in
                 *) abort "End the running test and reboot first" ;;
             esac
         fi
-        ui_print "- Verified v$old_version. Reboot after updating." ;;
+        ui_print "- Verified installed module. Reboot after updating." ;;
     *) abort "Unexpected OxygenOS app filter" ;;
 esac
 set_perm_recursive "$MODPATH/system" 0 0 0755 0644 u:object_r:system_file:s0

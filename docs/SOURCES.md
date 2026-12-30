@@ -4,7 +4,7 @@
 
 | Path | Contents |
 | --- | --- |
-| [module/](../module/) | KernelSU module tree with v1.0.0 metadata |
+| [module/](../module/) | KernelSU module tree and [current release metadata](../module/module.prop) |
 | [variants/ksu/](../variants/ksu/) | v0.2.4 KernelSU package sources and WebUI |
 | [variants/runtime/](../variants/runtime/) | v0.3.1 package overlay for the v0.2.4 sources |
 | [variants/ezjb/](../variants/ezjb/) | EZJB cold-boot bundle sources and integration notes |

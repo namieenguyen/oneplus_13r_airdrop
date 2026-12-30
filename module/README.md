@@ -13,6 +13,10 @@ The module requires **CPH2645 on OxygenOS 16.0.10.500(EX01)**. It keeps stock Wi
 
 Remove the module before updating OxygenOS. Android may retain Mosey's permission grants after removal.
 
+## Module updates
+
+KernelSU Manager checks GitHub Releases for new versions. Close Quick Share and turn off AirDrop before approving an update in Manager. Reboot after installation. Users on v1.0.0 need to install a newer ZIP manually once to enable update checks.
+
 ## Credits
 
 - [thelok1s/mosey-extended](https://github.com/thelok1s/mosey-extended) inspired both Vivo projects below.

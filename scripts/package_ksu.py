@@ -11,7 +11,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 variant_option = parser.add_mutually_exclusive_group()
 variant_option.add_argument('--runtime', action='store_true', help='Build experimental on-demand EZJB package')
 variant_option.add_argument('--release', action='store_true', help='Package the current module from build/modules')
+parser.add_argument('--previous', type=Path, help='Carry forward upgrade fingerprints from the previous published ZIP')
 args = parser.parse_args()
+if args.previous and not args.release:
+    parser.error('--previous requires --release')
 refs = Path('source/references')
 ultra, pro = refs/'ultra', refs/'pro'
 for root, rev in [(ultra,'d38d17f8956844a07bc74c4642c6f7b2db620eca'),(pro,'ff7e1ad8fe869d7885d3e6c84afea016f2b0c383')]:
@@ -51,8 +54,8 @@ for name, digest in [
 include('sources/x300pro-LICENSE',pro/'LICENSE')
 include('sources/AirDropVivoCN-LICENSE',ultra/'LICENSE')
 if args.release:
-    from package_release import add_release
-    add_release(files, include)
+    from package_release import add_release, write_update
+    add_release(files, include, args.previous)
 elif args.runtime:
     from runtime_ksu import add_runtime
     add_runtime(files, include)
@@ -66,8 +69,8 @@ else:
 def manifest(exclude=()):
     return ''.join(f'{sha256(data).hexdigest()}  {name}\n' for name,data in sorted(files.items())
                    if name not in exclude).encode()
-# KernelSU removes the installer and README and may update module metadata.
-files['runtime.sha256']=manifest({'customize.sh','README.md','module.prop'})
+# Installer inputs belong in payload.sha256 only. KernelSU may also update module.prop.
+files['runtime.sha256']=manifest({'customize.sh','README.md','module.prop','upgrade.txt'})
 files['payload.sha256']=manifest()
 version=next(line.split('=',1)[1] for line in files['module.prop'].decode().splitlines() if line.startswith('version='))
 out=Path('dist/runtime' if args.runtime else 'dist')/f'QuickShare-AirDrop-13R-CPH2645-500-v{version}.zip'
@@ -81,4 +84,6 @@ with ZipFile(out,'w') as z:
         z.writestr(entry,data,compress_type=ZIP_DEFLATED,compresslevel=9)
 checksum=f'{sha256(out.read_bytes()).hexdigest()}  {out.name}\n'
 out.with_suffix('.zip.sha256').write_text(checksum)
+if args.release:
+    write_update(out, files['module.prop'])
 print(checksum,end='')

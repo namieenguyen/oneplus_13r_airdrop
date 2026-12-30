@@ -1,6 +1,7 @@
 id=kiwi_mosey_13r
 name=Quick Share • AirDrop for OnePlus 13R
-version=1.0.0
-versionCode=10000
+version=1.0.1
+versionCode=10001
+updateJson=https://github.com/namieenguyen/oneplus_13r_airdrop/releases/latest/download/update.json
 author=namieenguyen
 description=Experimental. CPH2645 on OxygenOS 16.0.10.500 only. Stock Wi-Fi at boot. Action or WebUI temporarily switches the driver and firmware. May crash or require a forced restart.

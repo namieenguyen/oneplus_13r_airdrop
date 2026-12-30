@@ -25,6 +25,12 @@ The [installer](module/customize.sh) checks for a **OnePlus 13R CPH2645 (OP5D3BL
 4. Tap **Turn on AirDrop**. When the WebUI says **AirDrop ready**, open Quick Share to test discovery.
 5. Close Quick Share before tapping **Turn off AirDrop**. If the WebUI requests a reboot, restart Android before trying again.
 
+## Updates
+
+Starting with **v1.0.1**, KernelSU Manager can check for new releases automatically. If you're on v1.0.0, install the newer ZIP manually once to enable update checks.
+
+When Manager offers an update, close Quick Share and turn off AirDrop first. Review the changelog, approve the update in Manager and reboot. The module never downloads or installs code at boot.
+
 ## Credits
 
 Both [AirDropVivoCN](https://github.com/34306/AirDropVivoCN) and [x300pro-cn-airdrop](https://github.com/HieuTrungMc/x300pro-cn-airdrop) credit **[thelok1s/mosey-extended](https://github.com/thelok1s/mosey-extended)** as their inspiration. This OnePlus port combines components from those projects with work from the Galaxy S23 Ultra AirDrop port.
@@ -50,6 +56,8 @@ python3 scripts/package_ksu.py --release
 ```
 
 The [packager](scripts/package_release.py) checks the firmware hashes and kernel ABI before writing the ZIP and checksum to `dist/`. These offline checks cannot establish whether a transfer will succeed.
+
+For a new release, increase `version` and `versionCode` in [module.prop](module/module.prop), update [CHANGELOG.md](CHANGELOG.md) and push the matching `vX.Y.Z` tag. The workflow verifies the previous release ZIP, carries forward its recognized runtime hashes and tests the upgrade. It publishes `update.json` and the changelog alongside the ZIP. To reproduce those upgrade checks locally, pass `--previous <verified-release.zip>` to the packager and run `python3 tests/test_updates.py <previous.zip> <new.zip>`.
 
 ### Earlier experiments
 
