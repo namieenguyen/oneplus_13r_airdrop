@@ -1,0 +1,56 @@
+--- a/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c
++++ b/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c
+@@ -36,6 +36,45 @@
+ #endif
+ #include <wlan_dfs_utils_api.h>
+ #include <cfg_scan.h>
++#include <linux/moduleparam.h>
++
++/* A single passive rejoin scan on the former STA channel after a driver
++ * swap. Only narrow an existing, regulatory-filtered STA request. Never
++ * add a channel, change the domain or affect subsequent full scans.
++ */
++static unsigned int kiwi_rejoin_mhz;
++module_param(kiwi_rejoin_mhz, uint, 0400);
++MODULE_PARM_DESC(kiwi_rejoin_mhz, "Previous 5 GHz STA frequency in MHz");
++
++static void kiwi_rejoin_scan(struct scan_start_request *req)
++{
++	struct scan_req_params *scan = &req->scan_req;
++	struct chan_list *list = &scan->chan_list;
++	unsigned int freq = READ_ONCE(kiwi_rejoin_mhz);
++	unsigned int i;
++
++	if (!freq || !WLAN_REG_IS_5GHZ_CH_FREQ(freq) ||
++	    scan->scan_type != SCAN_TYPE_DEFAULT ||
++	    wlan_vdev_mlme_get_opmode(req->vdev) != QDF_STA_MODE ||
++	    policy_mgr_get_connection_count(wlan_vdev_get_psoc(req->vdev)))
++		return;
++
++	for (i = 0; i < list->num_chan; i++) {
++		if (list->chan[i].freq != freq)
++			continue;
++		if (cmpxchg(&kiwi_rejoin_mhz, freq, 0U) != freq)
++			return;
++		list->chan[0] = list->chan[i];
++		list->num_chan = 1;
++		scan->scan_f_passive = true;
++		scan->scan_f_bcast_probe = false;
++		scan->scan_ctrl_flags_ext |= SCAN_FLAG_EXT_FILTER_PUBLIC_ACTION_FRAME;
++		scan->adaptive_dwell_time_mode = SCAN_DWELL_MODE_STATIC;
++		scan->dwell_time_passive = 160;
++		scm_info("KIWI rejoin scan %u MHz", freq);
++		return;
++	}
++}
+ 
+ QDF_STATUS
+ scm_scan_free_scan_request_mem(struct scan_start_request *req)
+@@ -1288,6 +1327,7 @@
+ 	scm_update_channel_list(req, scan_obj);
+ 
+ 	wlan_scan_update_low_latency_profile_chnlist(vdev, req);
++	kiwi_rejoin_scan(req);
+ }
+ 
+ static inline void scm_print_scan_req_info(struct scan_req_params *req)

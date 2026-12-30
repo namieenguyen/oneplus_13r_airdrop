@@ -1,0 +1,9 @@
+/inputs/
+/source/
+/vendor
+/out/
+/build/
+/logs/
+/dist/
+/tests/node_modules/
+__pycache__/

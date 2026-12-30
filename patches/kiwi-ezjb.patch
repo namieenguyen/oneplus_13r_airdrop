@@ -1,0 +1,878 @@
+--- a/qcacld-3.0/core/hdd/inc/wlan_hdd_wondertap.h
++++ b/qcacld-3.0/core/hdd/inc/wlan_hdd_wondertap.h
+@@ -17,6 +17,9 @@
+ 
+ #ifdef DRIVER_PASSTHRU_MODE
+ #include <qdf_wondertap.h>
++
++void wlan_hdd_wondertap_fault(void);
++bool wlan_hdd_wondertap_faulted(void);
+ 
+ #define WLAN_WONDERTAP_VDEV_OP_TIMEOUT_MS 10000
+ 
+@@ -149,6 +152,9 @@
+  */
+ void hdd_sme_passthrough_mode_callback(uint8_t vdev_id, bool is_up);
+ #else
++static inline void wlan_hdd_wondertap_fault(void) {}
++static inline bool wlan_hdd_wondertap_faulted(void) { return false; }
++
+ static inline int wlan_hdd_wondertap_register_ops(struct device *dev)
+ {
+ 	return 0;
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_cfg80211.c
+@@ -14624,7 +14624,7 @@
+ 	wlan_mlme_set_t2lm_negotiation_supported(hdd_ctx->psoc,
+ 						 t2lm_support);
+ 	if (mac_ctx->usr_eht_testbed_cfg &&
+-	    t2lm_support != T2LM_NEGOTIATION_DISABLED) {
++	    t2lm_support != WLAN_T2LM_DISABLE) {
+ 		hdd_debug("clear user disabled roaming for eht testbed");
+ 		ucfg_clear_user_disabled_roaming(hdd_ctx->psoc,
+ 						 link_info->vdev_id);
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
+@@ -2220,6 +2220,7 @@
+ 		hdd_debug("Received smmu fault indication");
+ 		break;
+ 	case PLD_FW_DOWN:
++		wlan_hdd_wondertap_fault();
+ 		hdd_debug("Received firmware down indication");
+ 		hdd_dump_log_buffer(NULL, NULL);
+ 		hif_set_target_access_allowed(false);
+@@ -2332,7 +2333,13 @@
+ 	if (errno)
+ 		goto out;
+ 
+-	errno = wlan_hdd_runtime_suspend(dev);
++	/* A recovered radio faulted in PMO on the 13R. Defer runtime
++	 * suspend for this module lifetime after a radio failure.
++	 */
++	if (wlan_hdd_wondertap_faulted())
++		errno = -EBUSY;
++	else
++		errno = wlan_hdd_runtime_suspend(dev);
+ 
+ 	osif_psoc_sync_op_stop(psoc_sync);
+ 
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
+@@ -2016,6 +2016,7 @@
+ 	struct wlan_objmgr_vdev *vdev;
+ 	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
+ 
++	wlan_hdd_wondertap_fault();
+ 	hdd_info("WLAN driver shutting down!");
+ 
+ 	/* Get the HDD context. */
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <wlan_hdd_wondertap.h>
++#include "pld_common.h"
+ #include <wlan_hdd_main.h>
+ #include <osif_psoc_sync.h>
+ #include <osif_vdev_sync.h>
+@@ -23,6 +24,42 @@
+ static struct hdd_wondertap_context *g_wt_ctx;
+ static DEFINE_MUTEX(g_wt_ctx_mutex);
+ 
++/* Sticky for this module lifetime. A down event can precede SSR teardown
++ * by several seconds. Do not rebind Wonder or try a live swap after it.
++ */
++static bool kiwi_wonder_fault;
++module_param(kiwi_wonder_fault, bool, 0400);
++MODULE_PARM_DESC(kiwi_wonder_fault, "Wonder requires a reboot after firmware or vdev failure");
++
++void wlan_hdd_wondertap_fault(void)
++{
++	WRITE_ONCE(kiwi_wonder_fault, true);
++}
++
++bool wlan_hdd_wondertap_faulted(void)
++{
++	return READ_ONCE(kiwi_wonder_fault);
++}
++
++/* CNSS obtains this ID from the running radio via QMI. A filesystem
++ * overlay alone does not prove which image was loaded by MHI.
++ */
++static bool kiwi_wonder_firmware_ok(struct device *dev)
++{
++	static const char expected[] =
++		"WLAN.HMT.2.0.c3-01013-QCAHMTSWPL_V1.0_V2.0_SILICONZ-1.168922.80.191481.3";
++	static const char prefix[] = "QC_IMAGE_VERSION_STRING=";
++	struct pld_soc_info info = {0};
++	const char *id = info.fw_build_id;
++
++	if (!dev || pld_get_soc_info(dev, &info))
++		return false;
++	if (!strncmp(id, prefix, sizeof(prefix) - 1))
++		id += sizeof(prefix) - 1;
++
++	return !strcmp(id, expected);
++}
++
+ static enum phy_ch_width
+ __wlan_hdd_convert_wt_bandwidth_to_phy_ch_width(qdf_wondertap_rate_bw_t bw)
+ {
+@@ -74,6 +111,9 @@
+ 	QDF_STATUS status;
+ 	int ret;
+ 
++	if (READ_ONCE(kiwi_wonder_fault))
++		return QDF_STATUS_E_FAILURE;
++
+ 	if (wlan_hdd_change_hw_mode_for_given_chnl(adapter, params->freq,
+ 						   POLICY_MGR_UPDATE_REASON_SET_OPER_CHAN)) {
+ 		hdd_err("Failed to change HW mode");
+@@ -107,8 +147,22 @@
+ 	req.center_freq_seg0 = ch_params.center_freq_seg0;
+ 	req.center_freq_seg1 = ch_params.center_freq_seg1;
+ 
++	/* KIWI_V2: avoid forcing EHT20 for 2.4 GHz Wonder discovery.
++	 * Do not change normal STA negotiation or wider channels.
++	 */
+ 	sme_fill_channel_change_request(hdd_ctx->mac_handle, &req,
+-					eCSR_DOT11_MODE_11be);
++					WLAN_REG_IS_24GHZ_CH_FREQ(params->freq) &&
++					ch_width == CH_WIDTH_20MHZ ?
++					eCSR_DOT11_MODE_11ax : eCSR_DOT11_MODE_11be);
++
++	/* CSR auto mode may have promoted the requested AX mode back to BE.
++	 * Cap the translated mode before PE derives session capabilities.
++	 */
++	if (WLAN_REG_IS_24GHZ_CH_FREQ(params->freq) &&
++	    ch_width == CH_WIDTH_20MHZ &&
++	    (req.dot11mode == MLME_DOT11_MODE_11BE ||
++	     req.dot11mode == MLME_DOT11_MODE_11BE_ONLY))
++		req.dot11mode = MLME_DOT11_MODE_11AX;
+ 
+ 	hdd_debug("dot11mode:%d nw_type:%d", req.dot11mode, req.nw_type);
+ 
+@@ -133,6 +187,7 @@
+ 	status = qdf_wait_for_event_completion(&g_wt_ctx->wondertap_vdev_event,
+ 					       WLAN_WONDERTAP_VDEV_OP_TIMEOUT_MS);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
++		wlan_hdd_wondertap_fault();
+ 		hdd_err("wondertap vdev up failed:%d", status);
+ 	} else {
+ 		val.cdp_passthru_vdev_freq = params->freq;
+@@ -886,11 +941,13 @@
+ 	struct osif_vdev_sync *vdev_sync;
+ 	struct hdd_adapter *adapter;
+ 	struct hdd_wondertap_context *wt_ctx;
+-	uint8_t curr_cc[REG_ALPHA2_LEN + 1] = {0};
+ 	QDF_STATUS status;
+ 	int errno;
+ 
+ 	hdd_enter();
++
++	if (READ_ONCE(kiwi_wonder_fault))
++		return -EIO;
+ 
+ 	if (!hdd_ctx || !params || !handle)
+ 		return -EINVAL;
+@@ -943,14 +1000,12 @@
+ 		goto destroy_sync;
+ 	}
+ 
+-	ucfg_reg_get_current_country(hdd_ctx->psoc, curr_cc);
+-
+-	hdd_info("set regulatory cc:%s curr_cc:%s", params->country_code,
+-		 curr_cc);
+-
+-	errno = hdd_reg_set_country(hdd_ctx, (char *)params->country_code);
+-	if (errno) {
+-		hdd_info("set country code failed:%d", errno);
++	/* Recheck after idle restart before creating any passthrough vdev.
++	 * OxygenOS owns regulatory state, including the current country.
++	 */
++	if (wlan_hdd_wondertap_faulted() ||
++	    !kiwi_wonder_firmware_ok(hdd_ctx->parent_dev)) {
++		errno = -EOPNOTSUPP;
+ 		goto destroy_sync;
+ 	}
+ 
+@@ -958,7 +1013,7 @@
+ 	if (!wt_ctx) {
+ 		hdd_err("wondertap memory alloc failed");
+ 		errno = -ENOMEM;
+-		goto mem_malloc_failed;
++		goto destroy_sync;
+ 	}
+ 
+ 	status = qdf_event_create(&wt_ctx->wondertap_vdev_event);
+@@ -1045,9 +1100,6 @@
+ 
+ create_wondertap_event_failed:
+ 	qdf_mem_free(wt_ctx);
+-
+-mem_malloc_failed:
+-	hdd_reg_set_country(hdd_ctx, curr_cc);
+ 
+ destroy_sync:
+ 	osif_vdev_sync_trans_stop(vdev_sync);
+@@ -1124,10 +1176,6 @@
+ 	osif_vdev_sync_wait_for_ops(vdev_sync);
+ 
+ 	__wlan_hdd_destroy_wondertap_intf(hdd_ctx, wt_adapter);
+-
+-	errno = hdd_reg_set_country(hdd_ctx, (char *)params->country_code);
+-	if (errno)
+-		hdd_info("set country code failed:%d", errno);
+ 
+ 	sta_adapter = hdd_get_adapter(hdd_ctx, QDF_STA_MODE);
+ 	if (sta_adapter) {
+@@ -2160,6 +2208,16 @@
+ 
+ int wlan_hdd_wondertap_register_ops(struct device *dev)
+ {
++	if (READ_ONCE(kiwi_wonder_fault)) {
++		hdd_err("Wonder disabled until reboot after radio failure");
++		return -EIO;
++	}
++
++	if (!kiwi_wonder_firmware_ok(dev)) {
++		hdd_err("Wonder disabled: missing or unexpected KIWI firmware ID");
++		return -EOPNOTSUPP;
++	}
++
+ 	return pld_set_vendor_wonder_priv_data(dev, &wlan_drv_wondertap_priv);
+ }
+ 
+--- a/qcacld-3.0/core/mac/src/sys/legacy/src/utils/src/parser_api.c
++++ b/qcacld-3.0/core/mac/src/sys/legacy/src/utils/src/parser_api.c
+@@ -14869,15 +14869,13 @@
+ 	mlo_ie->medium_sync_delay_info_present = 0;
+ 	mlo_ie->mld_id_present = 0;
+ 
+-	if (mlo_ie->mld_mac_address_present) {
+-		mld_addr =
+-		    (struct qdf_mac_addr *)wlan_vdev_mlme_get_mldaddr(vdev);
+-		qdf_mem_copy(&mlo_ie->mld_mac_addr,
+-			     mld_addr,
+-			     QDF_MAC_ADDR_SIZE);
+-		presence_bitmap |= WLAN_ML_RV_CTRL_PBM_MLDMACADDR_P;
+-		mlo_ie->common_info_length += QDF_MAC_ADDR_SIZE;
+-	}
++	/* The reconfiguration variant always includes the MLD address. */
++	mld_addr = (struct qdf_mac_addr *)wlan_vdev_mlme_get_mldaddr(vdev);
++	if (!mld_addr)
++		return QDF_STATUS_E_NULL_VALUE;
++	qdf_mem_copy(&mlo_ie->mld_mac_addr, mld_addr, QDF_MAC_ADDR_SIZE);
++	presence_bitmap |= WLAN_ML_RV_CTRL_PBM_MLDMACADDR_P;
++	mlo_ie->common_info_length += QDF_MAC_ADDR_SIZE;
+ 
+ 	if (mlo_ie->mld_capab_and_op_present) {
+ 		presence_bitmap |= WLAN_ML_RV_CTRL_PBM_MLDCAPANDOP_P;
+--- a/qcacld-3.0/core/pld/src/pld_common.c
++++ b/qcacld-3.0/core/pld/src/pld_common.c
+@@ -20,6 +20,7 @@
+ #define pr_fmt(fmt) "wlan_pld:%s:%d:: " fmt, __func__, __LINE__
+ 
+ #include <linux/printk.h>
++#include <linux/of.h>
+ #include <linux/err.h>
+ #include <linux/string.h>
+ #include <linux/list.h>
+@@ -3107,7 +3108,7 @@
+ 
+ 	switch (pld_get_bus_type(dev)) {
+ 	case PLD_BUS_TYPE_PCIE:
+-		ret = pld_pcie_set_vendor_wonder_priv_data(priv_data);
++		ret = pld_pcie_set_vendor_wonder_priv_data(dev, priv_data);
+ 		break;
+ 	default:
+ 		return -EOPNOTSUPP;
+--- a/qcacld-3.0/core/pld/src/pld_pcie.c
++++ b/qcacld-3.0/core/pld/src/pld_pcie.c
+@@ -18,6 +18,10 @@
+  */
+ 
+ #include <linux/platform_device.h>
++#include <linux/of.h>
++#ifdef DRIVER_PASSTHRU_MODE
++#include <wonder/wondertap.h>
++#endif
+ #include <linux/err.h>
+ #include <linux/pci.h>
+ #include <linux/list.h>
+@@ -37,6 +41,44 @@
+ #include "cds_api.h"
+ 
+ #ifdef CONFIG_PCI
++
++#ifdef DRIVER_PASSTHRU_MODE
++/*
++ * The 13R has no Samsung CNSS Wonder provider. Publish one child for the
++ * KIWI radio while its callbacks are valid. Synchronous unregister lets
++ * the consumer quiesce before HDD tears down those callbacks.
++ */
++static DEFINE_MUTEX(kiwi_wonder_lock);
++static struct platform_device *kiwi_wonder;
++
++int pld_pcie_set_vendor_wonder_priv_data(struct device *dev, const void *data)
++{
++	struct platform_device *pdev;
++	int ret = 0;
++
++	mutex_lock(&kiwi_wonder_lock);
++	if (!data) {
++		if (kiwi_wonder) {
++			platform_device_unregister(kiwi_wonder);
++			kiwi_wonder = NULL;
++		}
++	} else if (kiwi_wonder) {
++		ret = -EBUSY;
++	} else {
++		pdev = platform_device_register_data(dev, "kiwi-wondertap",
++						    PLATFORM_DEVID_NONE, data,
++						    sizeof(struct wondertap_priv));
++		if (IS_ERR(pdev))
++			ret = PTR_ERR(pdev);
++		else
++			kiwi_wonder = pdev;
++	}
++	mutex_unlock(&kiwi_wonder_lock);
++	if (ret)
++		dev_err(dev, "Wondertap registration failed: %d\n", ret);
++	return ret;
++}
++#endif
+ 
+ #ifdef QCA_WIFI_3_0_ADRASTEA
+ #define CE_COUNT_MAX 12
+@@ -288,8 +330,7 @@
+  *
+  * Return: void
+  */
+-static void pld_pcie_uevent(struct pci_dev *pdev,
+-			    enum cnss_driver_status status)
++static void pld_pcie_uevent(struct pci_dev *pdev, uint32_t status)
+ {
+ 	struct pld_context *pld_context;
+ 	struct pld_uevent_data data = {0};
+@@ -891,17 +932,11 @@
+ 	return cnss_wlan_disable(dev, CNSS_OFF);
+ }
+ 
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+ int pld_pcie_get_tsf_gpio(struct device *dev)
+ {
+-	return cnss_get_wlan_tsf_gpio(dev);
+-}
+-#else
+-int pld_pcie_get_tsf_gpio(struct device *dev)
+-{
++	/* No TSF GPIO API in the OnePlus .500 CNSS2 provider. */
+ 	return -EINVAL;
+ }
+-#endif
+ 
+ int pld_pcie_get_fw_files_for_target(struct device *dev,
+ 				     struct pld_fw_files *pfw_files,
+@@ -1002,9 +1037,8 @@
+ 	case PLD_REASON_LINK_DOWN:
+ 		cnss_reason = CNSS_REASON_LINK_DOWN;
+ 		break;
++	/* OnePlus uses the default recovery path for host assertions. */
+ 	case PLD_REASON_FW_ASSERTION_FAIL:
+-		cnss_reason = CNSS_REASON_FW_ASSERTION_FAIL;
+-		break;
+ 	default:
+ 		cnss_reason = CNSS_REASON_DEFAULT;
+ 		break;
+--- a/qcacld-3.0/core/pld/src/pld_pcie.h
++++ b/qcacld-3.0/core/pld/src/pld_pcie.h
+@@ -619,7 +619,7 @@
+ }
+ 
+ static inline
+-int pld_pcie_set_vendor_wonder_priv_data(const void *priv_data)
++int pld_pcie_set_vendor_wonder_priv_data(struct device *dev, const void *priv_data)
+ {
+ 	return -EINVAL;
+ }
+@@ -1093,7 +1093,22 @@
+ 
+ static inline bool pld_pcie_is_ipa_shared_smmu_enable(struct device *dev)
+ {
+-	return cnss_ipa_wlan_shared_smmu_supported(dev);
++	/* OnePlus CNSS2 does not export Samsung's shared-context query. */
++	struct device_node *ipa, *ipa_group, *wifi_group;
++	bool shared;
++
++	if (!dev || !dev->of_node)
++		return false;
++	ipa = of_find_compatible_node(NULL, NULL, "qcom,ipa-smmu-wlan-cb");
++	if (!ipa)
++		return false;
++	ipa_group = of_parse_phandle(ipa, "qcom,iommu-group", 0);
++	wifi_group = of_parse_phandle(dev->of_node, "qcom,iommu-group", 0);
++	shared = ipa_group && ipa_group == wifi_group;
++	of_node_put(wifi_group);
++	of_node_put(ipa_group);
++	of_node_put(ipa);
++	return shared;
+ }
+ 
+ static inline
+@@ -1201,13 +1216,11 @@
+ static inline int
+ pld_pcie_get_iova_info(struct device *dev, uint64_t *addr, uint64_t *size)
+ {
+-	return cnss_pci_get_iova_info(dev, addr, size);
+-}
+-
+-static inline
+-int pld_pcie_set_vendor_wonder_priv_data(const void *priv_data)
+-{
+-	return cnss_set_vendor_wonder_priv_data(priv_data);
+-}
+-#endif
+-#endif
++	/* The OnePlus CNSS2 API has no RX recycling IOVA query. */
++	return -EOPNOTSUPP;
++}
++
++int pld_pcie_set_vendor_wonder_priv_data(struct device *dev,
++					 const void *priv_data);
++#endif
++#endif
+--- a/qca-wifi-host-cmn/umac/mlme/vdev_mgr/core/src/vdev_mgr_ops.c
++++ b/qca-wifi-host-cmn/umac/mlme/vdev_mgr/core/src/vdev_mgr_ops.c
+@@ -24,6 +24,7 @@
+  * and sending vdev mgmt commands to target_if/mlme
+  */
+ #include "vdev_mgr_ops.h"
++#include <wmi_unified_param.h>
+ #include <wlan_objmgr_vdev_obj.h>
+ #include <wlan_vdev_mlme_api.h>
+ #include <wlan_pdev_mlme.h>
+@@ -534,6 +535,32 @@
+ }
+ #endif
+ 
++/* Keep host and firmware channel modes aligned on start and restart.
++ * Limit only 2.4 GHz HE20/EHT20 on the Wonder passthrough vdev.
++ */
++static void kiwi_wonder_start_mode(struct vdev_mlme_obj *mlme_obj,
++				   struct wlan_channel *chan,
++				   struct vdev_start_params *param,
++				   enum QDF_OPMODE op_mode)
++{
++	/* This legacy field carries the converted WMI value. */
++	uint32_t fw_mode = param->channel.phy_mode;
++
++	if (op_mode != QDF_PASSTHRU_MODE ||
++	    chan->ch_width != CH_WIDTH_20MHZ ||
++	    !WLAN_REG_IS_24GHZ_CH_FREQ(param->channel.mhz) ||
++	    (fw_mode != WMI_HOST_MODE_11BE_EHT20_2G &&
++	     fw_mode != WMI_HOST_MODE_11AX_HE20_2G))
++		return;
++
++	chan->ch_phymode = WLAN_PHYMODE_11AXG_HE20;
++	chan->puncture_bitmap = 0;
++	mlme_obj->mgmt.generic.phy_mode = WMI_HOST_MODE_11AX_HE20_2G;
++	param->channel.phy_mode = (enum wlan_phymode)WMI_HOST_MODE_11AX_HE20_2G;
++	param->channel.puncture_bitmap = 0;
++	param->eht_ops = 0;
++}
++
+ static QDF_STATUS vdev_mgr_start_param_update(
+ 					struct vdev_mlme_obj *mlme_obj,
+ 					struct vdev_start_params *param)
+@@ -630,6 +657,7 @@
+ 	param->channel.allow_ht = mlme_obj->proto.ht_info.allow_ht;
+ 	param->channel.allow_vht = mlme_obj->proto.vht_info.allow_vht;
+ 	param->channel.phy_mode = mlme_obj->mgmt.generic.phy_mode;
++	kiwi_wonder_start_mode(mlme_obj, des_chan, param, op_mode);
+ 	param->channel.cfreq1 = des_chan->ch_cfreq1;
+ 	param->channel.cfreq2 = des_chan->ch_cfreq2;
+ 	param->channel.maxpower = mlme_obj->mgmt.generic.maxpower;
+--- a/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c
++++ b/qca-wifi-host-cmn/umac/scan/core/src/wlan_scan_manager.c
+@@ -34,6 +34,45 @@
+ #include <wlan_policy_mgr_api.h>
+ #include <wlan_dfs_utils_api.h>
+ #include <cfg_scan.h>
++#include <linux/moduleparam.h>
++
++/* A single passive rejoin scan on the former STA channel after a driver
++ * swap. Only narrow an existing, regulatory-filtered STA request. Never
++ * add a channel, change the domain or affect subsequent full scans.
++ */
++static unsigned int kiwi_rejoin_mhz;
++module_param(kiwi_rejoin_mhz, uint, 0400);
++MODULE_PARM_DESC(kiwi_rejoin_mhz, "Previous 5 GHz STA frequency in MHz");
++
++static void kiwi_rejoin_scan(struct scan_start_request *req)
++{
++	struct scan_req_params *scan = &req->scan_req;
++	struct chan_list *list = &scan->chan_list;
++	unsigned int freq = READ_ONCE(kiwi_rejoin_mhz);
++	unsigned int i;
++
++	if (!freq || !WLAN_REG_IS_5GHZ_CH_FREQ(freq) ||
++	    scan->scan_type != SCAN_TYPE_DEFAULT ||
++	    wlan_vdev_mlme_get_opmode(req->vdev) != QDF_STA_MODE ||
++	    policy_mgr_get_connection_count(wlan_vdev_get_psoc(req->vdev)))
++		return;
++
++	for (i = 0; i < list->num_chan; i++) {
++		if (list->chan[i].freq != freq)
++			continue;
++		if (cmpxchg(&kiwi_rejoin_mhz, freq, 0U) != freq)
++			return;
++		list->chan[0] = list->chan[i];
++		list->num_chan = 1;
++		scan->scan_f_passive = true;
++		scan->scan_f_bcast_probe = false;
++		scan->scan_ctrl_flags_ext |= SCAN_FLAG_EXT_FILTER_PUBLIC_ACTION_FRAME;
++		scan->adaptive_dwell_time_mode = SCAN_DWELL_MODE_STATIC;
++		scan->dwell_time_passive = 160;
++		scm_info("KIWI rejoin scan %u MHz", freq);
++		return;
++	}
++}
+ 
+ QDF_STATUS
+ scm_scan_free_scan_request_mem(struct scan_start_request *req)
+@@ -1293,6 +1332,7 @@
+ 	scm_update_channel_list(req, scan_obj);
+ 
+ 	wlan_scan_update_low_latency_profile_chnlist(vdev, req);
++	kiwi_rejoin_scan(req);
+ }
+ 
+ static inline void scm_dump_ssid_bssid_info(struct scan_req_params *req)
+--- a/wonder/mac80211.c
++++ b/wonder/mac80211.c
+@@ -714,6 +714,7 @@
+ 	return 0;
+ 
+ WONDER_PREPARATION_ERROR:
++	wonder_pdev_put(wonder);
+ 	wondertap_deinit(&wonder->wondertap_data);
+ 	return ret;
+ }
+@@ -1229,8 +1230,6 @@
+ 	wonder_txs_queue_init();
+ 	/* Initialize Delayed Work for TX Aggregation */
+ 	INIT_DELAYED_WORK(&wonder->tx_work, wonder_flush_worker);
+-	/* Prepare wondertap structure */
+-	wondertap_prep(&wonder->wondertap_data);
+ 	wonder_info("Wonder Virtual Soft-MAC Driver loaded successfully.\n");
+ 	return 0;
+ }
+@@ -1246,7 +1245,7 @@
+ char *physical_name = PDEV_NAME;
+ extern struct ieee80211_supported_band wonder_band_2ghz;
+ extern struct ieee80211_supported_band wonder_band_5ghz;
+-void *wonder_mac80211_init(void)
++void *wonder_mac80211_init(const struct wondertap_ops *ops)
+ {
+ 	struct ieee80211_hw *hw;
+ 	struct wonder_data *wonder = NULL;
+@@ -1263,6 +1262,17 @@
+ 	/* Initialize private data */
+ 	wonder = hw->priv;
+ 	wonder->hw = hw;
++	wondertap_prep(&wonder->wondertap_data);
++	wonder->wondertap_data.ver = WONDER_VERSION_1_6_5;
++	wonder->wondertap_data.wifi_ver = WONDER_VERSION_1_6_5;
++	ret = wondertap_get_capabilities(&wonder->wondertap_data,
++					 &wonder->wondertap_data.cap);
++	if (ret) {
++		ieee80211_free_hw(hw);
++		wonder = NULL;
++		goto end;
++	}
++	wonder->wondertap_data.wonder_ops = ops;
+ 	wonder->pdev = NULL;
+ 	wonder->data_version = WONDER_DATA_80211_RADIOTAP;
+ 	wonder->iftype = NL80211_IFTYPE_MONITOR;
+@@ -1329,7 +1339,13 @@
+ 		wonder = NULL;
+ 		goto end;
+ 	}
+-	wonder_ssr_init(wonder);
++	ret = wonder_ssr_init(wonder);
++	if (ret) {
++		wonder_error("Failed to register network notifier: %d\n", ret);
++		wonder_features_exit(wonder);
++		ieee80211_free_hw(hw);
++		wonder = NULL;
++	}
+ end:
+ 	g_wonder = wonder;
+ 	return wonder;
+--- a/wonder/mac80211.h
++++ b/wonder/mac80211.h
+@@ -14,7 +14,7 @@
+ #include "core.h"
+ extern char *physical_name;
+ 
+-void *wonder_mac80211_init(void);
++void *wonder_mac80211_init(const struct wondertap_ops *ops);
+ void wonder_mac80211_exit(void);
+ int wonder_debugfs_init(void *data);
+ void wonder_debugfs_exit(void);
+--- a/wonder/main.c
++++ b/wonder/main.c
+@@ -13,9 +13,6 @@
+ #include <linux/init.h>
+ #include <linux/netdevice.h>
+ #include <linux/platform_device.h>
+-#include <linux/component.h>
+-#include <linux/of.h>
+-#include <linux/of_platform.h>
+ 
+ #include "core.h"
+ #include "mac80211.h"
+@@ -29,167 +26,50 @@
+ MODULE_PARM_DESC(physical_name, "Interface name to use (e.g., wlan0, radiotap0, ...)");
+ 
+ 
+-#define WONDER_MAX_COMPAT_VERSIONS 6
+-static int wonder_ver_match_table[WONDER_MAX_COMPAT_VERSIONS] = {
+-	WONDER_VERSION_1_6_4,
+-	WONDER_VERSION_1_6_3,
+-	WONDER_VERSION_1_4,
+-	WONDER_VERSION_1_6_5,
+-	WONDER_VERSION_1_5,
+-	-1,
+-};
++/* The OnePlus Wi-Fi driver owns this platform device and its callbacks. */
++static int wonder_probe(struct platform_device *pdev)
++{
++	const struct wondertap_priv *priv = dev_get_platdata(&pdev->dev);
++	struct wonder_data *wonder;
++	int ret;
+ 
+-static bool wonder_ver_can_support(enum wondertap_ver slave, enum wondertap_ver master)
+-{
+-	int i;
+-
+-	if (slave < 0 || slave >= WONDER_VERSION_MAX)
+-		return false;
+-
+-	for (i = 0; i < WONDER_MAX_COMPAT_VERSIONS; i++) {
+-		if (wonder_ver_match_table[i] == -1)
+-			break;
+-		if (wonder_ver_match_table[i] == slave)
+-			return true;
++	if (!priv || !priv->wonder_ops)
++		return -ENODEV;
++	if (priv->ver != WONDER_VERSION_1_6_5)
++		return -EINVAL;
++	ret = wondertap_register_ops(priv->wonder_ops);
++	if (ret)
++		return ret;
++	wonder = wonder_mac80211_init(priv->wonder_ops);
++	if (!wonder) {
++		wondertap_unregister_ops(priv->wonder_ops);
++		return -ENODEV;
+ 	}
+-	return false;
++	ret = wonder_debugfs_init(wonder);
++	if (ret)
++		dev_warn(&pdev->dev, "debugfs unavailable: %d\n", ret);
++	return 0;
+ }
+ 
+-static int wonder_master_bind(struct device *dev)
++static int wonder_remove(struct platform_device *pdev)
+ {
+-	struct wondertap_data *wondertap = dev_get_drvdata(dev);
+-	struct platform_device *wlan_pdev;
+-	struct wondertap_priv *wlan_priv;
+-	int ret;
++	const struct wondertap_priv *priv = dev_get_platdata(&pdev->dev);
+ 
+-	dev_info(dev, "%s(): Binding...\n", __func__);
+-
+-	ret = component_bind_all(dev, NULL);
+-	if (ret)
+-		return ret;
+-
+-	wlan_pdev = of_find_device_by_node(wondertap->wlan_node);
+-	if (!wlan_pdev) {
+-		dev_err(dev, "%s(): Cannot find wlan platform device!\n", __func__);
+-		component_unbind_all(dev, NULL);
+-		return -ENODEV;
+-	}
+-
+-	wlan_priv = platform_get_drvdata(wlan_pdev);
+-	if (!wlan_priv || !wlan_priv->wonder_ops)
+-		goto err;
+-
+-	if (!wonder_ver_can_support(wlan_priv->ver, wondertap->ver)) {
+-		dev_err(dev, "%s(): wondertap interface version mismatch(%d,%d)!\n",
+-			__func__, wlan_priv->ver, wondertap->ver);
+-		goto err;
+-	}
+-	/* All matched, hook the ops to wondertap interface. */
+-	wondertap_register_ops(wlan_priv->wonder_ops);
+-	wondertap->wonder_ops = wlan_priv->wonder_ops;
+-	wondertap->wifi_ver = wlan_priv->ver;
+-	dev_info(dev, "%s(): Connected to wlan ver %d (cur: wonder ver %d)!\n",
+-		__func__, wlan_priv->ver, wondertap->ver);
+-	ret = wondertap_get_capabilities(wondertap, &wondertap->cap);
+-	if (ret) {
+-		dev_err(dev, "Failed to get wondertap capabilities, error: %d\n", ret);
+-		goto err;
+-	}
+-	put_device(&wlan_pdev->dev);
+-	return 0;
+-err:
+-	dev_err(dev, "%s(): wlan driver data invalid!\n", __func__);
+-	put_device(&wlan_pdev->dev);
+-	component_unbind_all(dev, NULL);
+-	return -EINVAL;
+-}
+-
+-static void wonder_master_unbind(struct device *dev)
+-{
+-	struct wondertap_data *wondertap = dev_get_drvdata(dev);
+-
+-	dev_info(dev, "%s(): Unbinding...\n", __func__);
+-
+-	wondertap_unregister_ops(wondertap->wonder_ops);
+-	component_unbind_all(dev, NULL);
+-}
+-
+-static const struct component_master_ops wonder_comp_ops = {
+-	.bind = wonder_master_bind,
+-	.unbind = wonder_master_unbind,
+-};
+-
+-static int wonder_compare_dev(struct device *dev, void *data)
+-{
+-	return (dev->of_node == data);
+-}
+-
+-static int wonder_probe(struct platform_device *pdev)
+-{
+-	struct wonder_data *wonder;
+-	struct wondertap_data *wondertap;
+-	struct component_match *match = NULL;
+-	struct device_node *provider_node;
+-	int ret;
+-
+-	dev_info(&pdev->dev, "%s(): probe\n", __func__);
+-	wonder = wonder_mac80211_init();
+-	if (!wonder)
+-		return -ENODEV;
+-
+-	wondertap = &wonder->wondertap_data;
+-	provider_node = of_parse_phandle(pdev->dev.of_node, "wondertap-provider", 0);
+-	if (!provider_node) {
+-		dev_err(&pdev->dev, "%s(): Missing 'wondertap-provider' in DTS\n", __func__);
+-		return -ENODEV;
+-	}
+-	wondertap->wlan_node = provider_node;
+-	/* Assign wondertap interface version will be used in the match process. */
+-	wondertap->ver = WONDER_VERSION_1_6_5;
+-	platform_set_drvdata(pdev, wondertap);
+-	component_match_add_release(&pdev->dev, &match, NULL,
+-							wonder_compare_dev, provider_node);
+-
+-	of_node_put(provider_node);
+-	ret = component_master_add_with_match(&pdev->dev, &wonder_comp_ops, match);
+-	if (ret) {
+-		dev_err(&pdev->dev, "%s(): Missing component\n", __func__);
+-		return -ENODEV;
+-	}
+-	return wonder_debugfs_init(wonder);
+-}
+-
+-static void wonder_remove(struct platform_device *pdev)
+-{
+-	component_master_del(&pdev->dev, &wonder_comp_ops);
+ 	wonder_debugfs_exit();
+ 	wonder_mac80211_exit();
+-}
+-
+-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
+-static int wonder_remove_wrapper(struct platform_device *pdev)
+-{
+-	wonder_remove(pdev);
++	wondertap_unregister_ops(priv->wonder_ops);
+ 	return 0;
+ }
+-#define wonder_remove wonder_remove_wrapper
+-#endif /* LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0) */
+-
+-static const struct of_device_id wonder_dt_ids[] = {
+-	{ .compatible = "google,wonder-drv-v1" },
+-	{ /* sentinel */ }
+-};
+-MODULE_DEVICE_TABLE(of, wonder_dt_ids);
+ 
+ static struct platform_driver wonder_driver = {
+ 	.probe = wonder_probe,
+ 	.remove = wonder_remove,
+ 	.driver = {
+-		.name = "wonder",
+-		.of_match_table = wonder_dt_ids,
++		.name = "kiwi-wondertap",
+ 	},
+ };
+ module_platform_driver(wonder_driver);
++MODULE_ALIAS("platform:kiwi-wondertap");
+ 
+ MODULE_DESCRIPTION("Google Wonder Virtual mac80211 Driver");
+ MODULE_LICENSE("GPL");
+--- a/wonder/wondertap.c
++++ b/wonder/wondertap.c
+@@ -82,11 +82,8 @@
+ 
+ int wondertap_init(struct wondertap_data *wondertap, const struct wondertap_init_params *_params)
+ {
+-	struct wondertap_init_params params;
+-	int ret = -EOPNOTSUPP;
+-#define WONDER_INIT_RETRY_CNT 5
+-#define WONDER_INIT_RETRY_WAIT 400
+-	int retry;
++	struct wondertap_init_params params = {0};
++	int ret = -EOPNOTSUPP;
+ 
+ 	mutex_lock(&wondertap->lock);
+ 	if (wondertap_is_up(wondertap)) {
+@@ -126,25 +123,12 @@
+ 	params.amsdu_enable = _params->amsdu_enable;
+ 
+ 	wondertap_dump_init_params(&params);
+-	for (retry = 0; retry <= WONDER_INIT_RETRY_CNT; retry++) {
+-
+-		if (!wondertap_ops || !wondertap_ops->init) {
+-			wonder_error("Vendor operation 'init' is not implemented\n");
+-			ret = -EOPNOTSUPP;
+-			goto out;
+-		}
+-
+-		ret = wondertap_ops->init(&wondertap->vendor_handle, &params);
+-		if (ret == 0)
+-			break;
+-
+-		if (retry < WONDER_INIT_RETRY_CNT) {
+-			wonder_warn(
+-				"Vendor init failed: %d. Retrying in %d ms...(retry %d)\n",
+-				ret, WONDER_INIT_RETRY_WAIT, retry + 1);
+-			msleep(WONDER_INIT_RETRY_WAIT);
+-		}
+-	}
++	if (!wondertap_ops || !wondertap_ops->init) {
++		ret = -EOPNOTSUPP;
++		goto out;
++	}
++	/* A failure may indicate firmware recovery. Never retry automatically. */
++	ret = wondertap_ops->init(&wondertap->vendor_handle, &params);
+ 
+ 	if (ret == 0) {
+ 		wondertap->state = WONDERTAP_STATE_UP;

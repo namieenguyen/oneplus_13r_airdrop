@@ -1,0 +1,26 @@
+# OnePlus 13R KIWI and Wonder, EZJB experimental port
+
+**Offline build for CPH2645_16.0.10.500(EX01) only.** This is a cold-boot integration archive for a controlled test image. It has no installer or automatic boot hook. Do not flash the archive or run it from a live Android shell. The previous discovery tests on the stock radio firmware required forced restarts. Keep discovery off until the platform and recovery checks below are complete.
+
+## What is included
+
+- OnePlus kernel 6.1.141-android14-11-o-g41d58e50fc53, arm64, CNSS2 and IPA interfaces with the [Samsung SM-S928B Android 17 EZJB WLAN source](https://github.com/bushman74/SM-S928B-Kernel/commit/f860a96daffcb5d6f88838478746119eda829127). Both modules are unsigned and lack module BTF.
+- KIWI_V2 host driver 5.2.1.139P-260723A and matching Wonder 1.6.5. The driver publishes a platform child using the 1.6.5 callback interface. The OnePlus platform lacks Samsung's optional TSF GPIO and IOVA queries. The port reports these as unavailable, leaves RX buffer recycling off and uses default OnePlus recovery for host assertions.
+- Unmodified AMSS and PHY microcode from [the S24 Ultra set used by the S23 port](https://github.com/dtechterminal/s23-ultra-tweaks/blob/c08e38526512ef07d2a64e9b3aa48965f4d94cd6/AGENTS.md#L11-L14). The source archive airdrop-S918WVLU8GZIF-2.tar.gz had SHA-256 deed1ee54334dbbf6086d2aa0d194183006826913a662900377f3760d7966e1c. The donor regulatory database, board files, calibration and Samsung helper modules are excluded. Keep the third-party files private.
+- The port preserves the existing HE20 cap for channel 6 and the optional one-time 5 GHz STA scan hint. It leaves country selection to OxygenOS, skips automatic vendor init retries, and blocks Wonder binding and subsequent runtime suspend after a radio fault until the driver is unloaded. This mitigation can increase power consumption after failure. The underlying suspend fault remains unproven.
+
+## Integration boundary
+
+The .500 CNSS2 code can retain both the MHI image allocation and the PHY buffer. Changing files after the first radio start can leave the old image in use or mix versions. No driver unload, live firmware replacement, SELinux change or raw partition write is part of this port.
+
+The archive contains a vendor tree fragment. A test image must supply these files from a trusted read-only filesystem, with the same SELinux contexts as the corresponding stock firmware and module files. It must serialize module loading and invoke the included pre-cnss.sh with the argument --before-cnss through the system shell in init's mount namespace after properties, firmware and vendor_dlkm are available and **before the first CNSS2 load**. The hook verifies the target, stock AMSS, PHY and KIWI hashes, candidate hashes, labels and module state. It binds only the PHY, AMSS and KIWI module read-only at the OnePlus paths. On failure it attempts to undo binds in reverse order. The caller must abort the test boot on any failure and use an independent stock boot path. A successful stage only verifies files. The normal platform loader still owns driver startup.
+
+**Stock boot order cannot satisfy this hook.** [Two boot logs and the phone's init rules](BOOT_SEQUENCE.md) show CNSS2 and KIWI loading during early-init, before the modem filesystem mount and KernelSU module scripts. The first firmware request follows later during calibration. Verify the first AMSS and PHY resolutions, firmware trust chain, board data, regulatory compatibility, memory allocation and PCIe negotiation in a controlled test boot. Keep an independent stock boot and recovery route. Do not use the v0.2.4 KernelSU controls with this port. Their file checks and live swap procedure belong to the older build.
+
+Wonder stays separate under optional/. The driver checks the full QMI-reported firmware build ID before publishing Wonder and again after idle restart before creating its virtual interface. Only WLAN.HMT.2.0.c3-01013-QCAHMTSWPL_V1.0_V2.0_SILICONZ-1.168922.80.191481.3 with or without the QC_IMAGE_VERSION_STRING= prefix passes. Short, missing or unknown IDs disable Wonder. This is an identity check, not proof of passthrough support. It cannot protect the initial firmware load. The guard does not block ordinary Wi-Fi.
+
+## Reproduction and verification
+
+In the prepared project workspace, run `bash scripts/build_ezjb.sh`. It uses the existing .500 kernel build and captured provider references. It fetches the pinned WLAN checkout if absent. A changed patch requires a fresh out/ezjb staging directory. Run `python3 scripts/verify.py --ezjb` to repeat the checks on the standalone modules. After unpacking the archive, `sha256sum -c SHA256SUMS` checks its contents.
+
+Version records partly reuse stock build inputs. The verifier also compares the 19 PCIe callback KCFI type IDs with the captured stock driver. This caught a mismatch in the firmware status callback, which now takes the OnePlus uint32_t argument. Offline checks cover patched source reproduction, compiled host-side logic, file staging simulations and module symbols. No hardware boot, firmware authentication, station association, suspend, discovery, transfer or rollback on a phone has been demonstrated.

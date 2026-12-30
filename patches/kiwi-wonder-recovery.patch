@@ -1,0 +1,185 @@
+--- a/qca-wifi-host-cmn/umac/mlme/vdev_mgr/core/src/vdev_mgr_ops.c
++++ b/qca-wifi-host-cmn/umac/mlme/vdev_mgr/core/src/vdev_mgr_ops.c
+@@ -24,6 +24,7 @@
+  * and sending vdev mgmt commands to target_if/mlme
+  */
+ #include "vdev_mgr_ops.h"
++#include <wmi_unified_param.h>
+ #include <wlan_objmgr_vdev_obj.h>
+ #include <wlan_vdev_mlme_api.h>
+ #include <wlan_pdev_mlme.h>
+@@ -460,6 +461,32 @@
+ }
+ #endif
+ 
++/* Keep host and firmware channel modes aligned on start and restart.
++ * Limit only 2.4 GHz HE20/EHT20 on the Wonder passthrough vdev.
++ */
++static void kiwi_wonder_start_mode(struct vdev_mlme_obj *mlme_obj,
++				   struct wlan_channel *chan,
++				   struct vdev_start_params *param,
++				   enum QDF_OPMODE op_mode)
++{
++	/* This legacy field carries the converted WMI value. */
++	uint32_t fw_mode = param->channel.phy_mode;
++
++	if (op_mode != QDF_PASSTHRU_MODE ||
++	    chan->ch_width != CH_WIDTH_20MHZ ||
++	    !WLAN_REG_IS_24GHZ_CH_FREQ(param->channel.mhz) ||
++	    (fw_mode != WMI_HOST_MODE_11BE_EHT20_2G &&
++	     fw_mode != WMI_HOST_MODE_11AX_HE20_2G))
++		return;
++
++	chan->ch_phymode = WLAN_PHYMODE_11AXG_HE20;
++	chan->puncture_bitmap = 0;
++	mlme_obj->mgmt.generic.phy_mode = WMI_HOST_MODE_11AX_HE20_2G;
++	param->channel.phy_mode = (enum wlan_phymode)WMI_HOST_MODE_11AX_HE20_2G;
++	param->channel.puncture_bitmap = 0;
++	param->eht_ops = 0;
++}
++
+ static QDF_STATUS vdev_mgr_start_param_update(
+ 					struct vdev_mlme_obj *mlme_obj,
+ 					struct vdev_start_params *param)
+@@ -556,6 +583,7 @@
+ 	param->channel.allow_ht = mlme_obj->proto.ht_info.allow_ht;
+ 	param->channel.allow_vht = mlme_obj->proto.vht_info.allow_vht;
+ 	param->channel.phy_mode = mlme_obj->mgmt.generic.phy_mode;
++	kiwi_wonder_start_mode(mlme_obj, des_chan, param, op_mode);
+ 	param->channel.cfreq1 = des_chan->ch_cfreq1;
+ 	param->channel.cfreq2 = des_chan->ch_cfreq2;
+ 	param->channel.maxpower = mlme_obj->mgmt.generic.maxpower;
+--- a/qcacld-3.0/core/hdd/inc/wlan_hdd_wondertap.h
++++ b/qcacld-3.0/core/hdd/inc/wlan_hdd_wondertap.h
+@@ -16,6 +16,8 @@
+ 
+ #ifdef DRIVER_PASSTHRU_MODE
+ #include <qdf_wondertap.h>
++
++void wlan_hdd_wondertap_fault(void);
+ 
+ #define WLAN_WONDERTAP_VDEV_OP_TIMEOUT_MS 10000
+ 
+@@ -76,6 +78,8 @@
+  */
+ void hdd_sme_passthrough_mode_callback(uint8_t vdev_id, bool is_up);
+ #else
++static inline void wlan_hdd_wondertap_fault(void) {}
++
+ static inline int wlan_hdd_wondertap_register_ops(struct device *dev)
+ {
+ 	return 0;
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_driver_ops.c
+@@ -2218,6 +2218,7 @@
+ 		hdd_debug("Received smmu fault indication");
+ 		break;
+ 	case PLD_FW_DOWN:
++		wlan_hdd_wondertap_fault();
+ 		hdd_debug("Received firmware down indication");
+ 		hdd_dump_log_buffer(NULL, NULL);
+ 		cds_set_target_ready(false);
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_power.c
+@@ -1946,6 +1946,7 @@
+ 	struct wlan_objmgr_vdev *vdev;
+ 	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
+ 
++	wlan_hdd_wondertap_fault();
+ 	hdd_info("WLAN driver shutting down!");
+ 
+ 	/* Get the HDD context. */
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -22,6 +22,18 @@
+ static struct hdd_wondertap_context *g_wt_ctx;
+ static DEFINE_MUTEX(g_wt_ctx_mutex);
+ 
++/* Sticky for this module lifetime. A down event can precede SSR teardown
++ * by several seconds. Do not rebind Wonder or try a live swap after it.
++ */
++static bool kiwi_wonder_fault;
++module_param(kiwi_wonder_fault, bool, 0400);
++MODULE_PARM_DESC(kiwi_wonder_fault, "Wonder requires a reboot after firmware or vdev failure");
++
++void wlan_hdd_wondertap_fault(void)
++{
++	WRITE_ONCE(kiwi_wonder_fault, true);
++}
++
+ static enum phy_ch_width
+ __wlan_hdd_convert_wt_bandwidth_to_phy_ch_width(qdf_wondertap_rate_bw_t bw)
+ {
+@@ -73,6 +85,9 @@
+ 	QDF_STATUS status;
+ 	int ret;
+ 
++	if (READ_ONCE(kiwi_wonder_fault))
++		return QDF_STATUS_E_FAILURE;
++
+ 	if (wlan_hdd_change_hw_mode_for_given_chnl(adapter, params->freq,
+ 						   POLICY_MGR_UPDATE_REASON_SET_OPER_CHAN)) {
+ 		hdd_err("Failed to change HW mode");
+@@ -114,6 +129,15 @@
+ 					ch_width == CH_WIDTH_20MHZ ?
+ 					eCSR_DOT11_MODE_11ax : eCSR_DOT11_MODE_11be);
+ 
++	/* CSR auto mode may have promoted the requested AX mode back to BE.
++	 * Cap the translated mode before PE derives session capabilities.
++	 */
++	if (WLAN_REG_IS_24GHZ_CH_FREQ(params->freq) &&
++	    ch_width == CH_WIDTH_20MHZ &&
++	    (req.dot11mode == MLME_DOT11_MODE_11BE ||
++	     req.dot11mode == MLME_DOT11_MODE_11BE_ONLY))
++		req.dot11mode = MLME_DOT11_MODE_11AX;
++
+ 	hdd_debug("dot11mode:%d nw_type:%d", req.dot11mode, req.nw_type);
+ 
+ 	status = qdf_event_reset(&g_wt_ctx->wondertap_vdev_event);
+@@ -137,6 +161,7 @@
+ 	status = qdf_wait_for_event_completion(&g_wt_ctx->wondertap_vdev_event,
+ 					       WLAN_WONDERTAP_VDEV_OP_TIMEOUT_MS);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
++		wlan_hdd_wondertap_fault();
+ 		hdd_err("wondertap vdev up failed:%d", status);
+ 	} else {
+ 		val.cdp_passthru_vdev_freq = params->freq;
+@@ -496,6 +521,9 @@
+ 
+ 	hdd_enter();
+ 
++	if (READ_ONCE(kiwi_wonder_fault))
++		return -EIO;
++
+ 	if (!hdd_ctx || !params || !handle)
+ 		return -EINVAL;
+ 
+@@ -1056,6 +1084,11 @@
+ 
+ int wlan_hdd_wondertap_register_ops(struct device *dev)
+ {
++	if (READ_ONCE(kiwi_wonder_fault)) {
++		hdd_err("Wonder disabled until reboot after radio failure");
++		return -EIO;
++	}
++
+ 	return pld_set_vendor_wonder_priv_data(dev, &wlan_drv_wondertap_priv);
+ }
+ 
+--- a/wonder/mac80211.c
++++ b/wonder/mac80211.c
+@@ -1102,7 +1102,13 @@
+ 		wonder = NULL;
+ 		goto end;
+ 	}
+-	wonder_ssr_init(wonder);
++	ret = wonder_ssr_init(wonder);
++	if (ret) {
++		wonder_error("Failed to register network notifier: %d\n", ret);
++		wonder_features_exit(wonder);
++		ieee80211_free_hw(hw);
++		wonder = NULL;
++	}
+ end:
+ 	g_wonder = wonder;
+ 	return wonder;

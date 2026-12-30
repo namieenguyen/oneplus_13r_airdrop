@@ -1,0 +1,7 @@
+# Mosey opens /dev/tun and creates its own virtual network interface.
+allow mosey_server tun_device chr_file { open read write ioctl }
+# TUNSETIFF and TUNGETIFF only.
+allowxperm mosey_server tun_device chr_file ioctl { 0x54ca 0x54d2 }
+allow mosey_server mosey_server tun_socket create
+# Interface flags, MTU and link address on Mosey's own configuration socket.
+allowxperm mosey_server mosey_server udp_socket ioctl { 0x8914 0x8922 0x8924 }

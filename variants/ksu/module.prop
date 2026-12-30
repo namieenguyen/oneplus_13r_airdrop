@@ -1,0 +1,6 @@
+id=kiwi_mosey_13r
+name=Quick Share • AirDrop for OnePlus 13R (experimental)
+version=0.2.4
+versionCode=204
+author=OnePlus 13R local port
+description=Open WebUI to turn AirDrop support on or off and check Wi-Fi. Experimental driver for OnePlus 13R CPH2645 .500 only. May crash Wi-Fi or reboot your phone.

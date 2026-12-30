@@ -1,0 +1,62 @@
+# KSU policy syntax. Only the fixed, non-root Mosey launcher uses this transition.
+type mosey_server domain
+enforce mosey_server
+typeattribute mosey_server coredomain
+type mosey_server_exec file_type
+typeattribute mosey_server_exec exec_type
+typeattribute mosey_server_exec system_file_type
+allow ksu mosey_server process { transition sigchld getattr signal }
+allow ksu mosey_server_exec file { read open getattr map execute }
+allow mosey_server mosey_server_exec file { entrypoint execute open read getattr map }
+allow mosey_server ksu process sigchld
+allow mosey_server ksu fd use
+# Startup in bionic, the linker and the Binder thread pool. The process-specific
+# entries in /proc/<pid> carry the process label, including exe, fd and maps.
+allow mosey_server mosey_server process { getsched getattr getrlimit getcap fork sigchld }
+allow mosey_server mosey_server dir { search getattr }
+allow mosey_server mosey_server lnk_file { read getattr }
+allow mosey_server mosey_server file { open read getattr }
+allow mosey_server proc dir search
+allow mosey_server proc lnk_file { read getattr }
+# Allow only the already-open launch log, not arbitrary device files.
+type kiwi_mosey_log file_type
+allow mosey_server kiwi_mosey_log file { append write getattr }
+allow mosey_server { system_file system_lib_file system_linker_exec system_bootstrap_lib_file } file { open read map execute getattr }
+allow mosey_server { system_file system_lib_file linkerconfig_file apex_mnt_dir } dir { search getattr read open }
+allow mosey_server { system_file system_lib_file apex_mnt_dir } lnk_file { read getattr }
+allow mosey_server { linkerconfig_file system_linker_config_file } file { read open map getattr }
+allow mosey_server null_device chr_file { read write open getattr ioctl }
+# Android libbinder waits for servicemanager.ready before contacting Binder.
+# Both readiness properties use servicemanager_prop on CPH2645.
+allow mosey_server servicemanager_prop file { getattr open read map }
+# /dev/binder is a symlink to /dev/binderfs/binder on this build.
+allow mosey_server binder_device lnk_file { getattr read }
+allow mosey_server binderfs dir search
+allow mosey_server binder_device chr_file { ioctl read write open map getattr }
+allow mosey_server servicemanager binder { call transfer }
+allow servicemanager mosey_server binder { call transfer }
+allow servicemanager mosey_server process getattr
+allow servicemanager mosey_server dir search
+allow servicemanager mosey_server file { read open getattr }
+# No specific service_contexts label for IMoseyService on this build.
+allow mosey_server default_android_service service_manager { add find }
+allow mosey_app default_android_service service_manager find
+allow mosey_app mosey_server binder { call transfer }
+allow mosey_server mosey_app binder { call transfer }
+allow mosey_server mosey_app fd use
+allow mosey_app mosey_server fd use
+allow mosey_server logdw_socket sock_file write
+allow mosey_server logd unix_dgram_socket sendto
+allow mosey_server mosey_server unix_dgram_socket { create connect read write getattr getopt setopt shutdown }
+# libmosey_daemon_ffi uses a local SOCK_STREAM socketpair at discovery startup.
+allow mosey_server mosey_server unix_stream_socket { create read write getattr getopt setopt shutdown }
+allow mosey_server mosey_server capability { net_admin net_raw }
+allow mosey_server { sysfs sysfs_net proc_net } dir { open search read getattr }
+allow mosey_server { sysfs sysfs_net proc_net } lnk_file { read getattr }
+allow mosey_server { sysfs sysfs_net proc_net } file { open read getattr }
+allow mosey_server mosey_server netlink_generic_socket { create bind read write connect getattr getopt setopt ioctl }
+allow mosey_server mosey_server netlink_route_socket { create bind read write connect getattr getopt setopt ioctl nlmsg_read nlmsg_readpriv nlmsg_write }
+allow mosey_server mosey_server packet_socket { create bind read write ioctl getattr getopt setopt map }
+allow mosey_server mosey_server { udp_socket tcp_socket } { create connect bind read write ioctl getattr getopt setopt shutdown }
+allow mosey_server node udp_socket node_bind
+allow mosey_server port udp_socket name_bind
