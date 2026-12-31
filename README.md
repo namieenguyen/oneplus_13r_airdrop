@@ -27,7 +27,7 @@ The [installer](module/customize.sh) checks for a **OnePlus 13R CPH2645 (OP5D3BL
 
 ## Updates
 
-Starting with **v1.0.1**, KernelSU Manager can check for new releases automatically. If you're on v1.0.0, install the newer ZIP manually once to enable update checks.
+KernelSU Manager can check GitHub Releases for updates automatically.
 
 When Manager offers an update, close Quick Share and turn off AirDrop first. Review the changelog, approve the update in Manager and reboot. The module never downloads or installs code at boot.
 

@@ -15,7 +15,7 @@ Remove the module before updating OxygenOS. Android may retain Mosey's permissio
 
 ## Module updates
 
-KernelSU Manager checks GitHub Releases for new versions. Close Quick Share and turn off AirDrop before approving an update in Manager. Reboot after installation. Users on v1.0.0 need to install a newer ZIP manually once to enable update checks.
+KernelSU Manager checks GitHub Releases for new versions. Close Quick Share and turn off AirDrop before approving an update in Manager. Reboot after installation.
 
 ## Credits
 
